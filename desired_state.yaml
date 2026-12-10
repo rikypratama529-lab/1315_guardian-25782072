@@ -1,0 +1,33 @@
+
+npm_xyz: "072"
+
+
+syslog_server: "10.0.137.125"
+
+
+router_policy:
+
+  loopback:
+
+    name: "Loopback72"
+
+    ip: "10.72.72.1/32"
+
+    description: "PROTECTED_BY_GUARDIAN_072"
+
+
+switch_policy:
+
+  vlan:
+
+    id: 572
+
+    name: "GUARDIAN_072"
+
+
+guardian:
+
+  poll_interval: 15
+
+  max_heal_attempts: 3
+
