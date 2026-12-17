@@ -1,0 +1,2 @@
+inventory.yaml *.csv incident_report_*.md *_backup* __pycache__/ *.pyc
+.env

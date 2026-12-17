@@ -10,6 +10,8 @@ import re
 
 import time
 
+import subprocess
+
 from datetime import datetime
 
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -21,6 +23,13 @@ from netmiko import ConnectHandler
 
 
 
+# ==========================================================
+
+# CONFIGURATION
+
+# ==========================================================
+
+
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 
 
@@ -28,6 +37,23 @@ INVENTORY_FILE = os.path.join(BASE_DIR, "inventory.yaml")
 
 POLICY_FILE = os.path.join(BASE_DIR, "desired_state.yaml")
 
+
+# Bisa diganti untuk pengujian Task 5:
+
+# python3 -c "import guardian; guardian.PLAYBOOK='x.yaml'; guardian.main()"
+
+PLAYBOOK = os.path.join(BASE_DIR, "deploy_golden.yaml")
+
+
+ANSIBLE_TIMEOUT = 60
+
+
+
+# ==========================================================
+
+# YAML
+
+# ==========================================================
 
 
 def load_yaml(filename):
@@ -67,6 +93,13 @@ def get_devices(inventory):
 
 
 
+# ==========================================================
+
+# NETMIKO CONNECTION
+
+# ==========================================================
+
+
 def make_connection(device, inventory):
 
     vars_data = inventory["all"]["children"]["network_devices"]["vars"]
@@ -88,6 +121,13 @@ def make_connection(device, inventory):
 
 
 
+# ==========================================================
+
+# GS-01: HOSTNAME
+
+# ==========================================================
+
+
 def check_hostname(connection, device, xyz):
 
     expected = f"{device['name']}-{xyz}"
@@ -96,11 +136,6 @@ def check_hostname(connection, device, xyz):
 
 
     status = "COMPLIANT" if actual == expected else "DRIFT"
-
-
-    if status == "DRIFT":
-
-        actual = f"renamed to {actual}"
 
 
     return {
@@ -117,6 +152,13 @@ def check_hostname(connection, device, xyz):
 
     }
 
+
+
+# ==========================================================
+
+# GS-02: SYSLOG
+
+# ==========================================================
 
 
 def check_syslog(connection, syslog_server):
@@ -147,6 +189,13 @@ def check_syslog(connection, syslog_server):
 
     }
 
+
+
+# ==========================================================
+
+# GS-03: ROUTER LOOPBACK
+
+# ==========================================================
 
 
 def check_loopback(connection, policy):
@@ -188,11 +237,13 @@ def check_loopback(connection, policy):
 
     if not is_up:
 
-        actual_parts.append("shutdown or not up/up")
+        actual_parts.append("interface not up/up")
+
 
     if not has_ip:
 
         actual_parts.append("IP missing or incorrect")
+
 
     if not has_description:
 
@@ -228,6 +279,13 @@ def check_loopback(connection, policy):
 
     }
 
+
+
+# ==========================================================
+
+# GS-04: SWITCH VLAN
+
+# ==========================================================
 
 
 def check_vlan(connection, policy):
@@ -281,6 +339,13 @@ def check_vlan(connection, policy):
 
     }
 
+
+
+# ==========================================================
+
+# POLL ONE DEVICE
+
+# ==========================================================
 
 
 def poll_device(device, policy, inventory):
@@ -339,11 +404,24 @@ def poll_device(device, policy, inventory):
 
         if connection:
 
-            connection.disconnect()
+            try:
+
+                connection.disconnect()
+
+            except Exception:
+
+                pass
 
 
     return device["name"], results
 
+
+
+# ==========================================================
+
+# POLL ALL DEVICES IN PARALLEL
+
+# ==========================================================
 
 
 def poll_all(devices, policy, inventory):
@@ -377,9 +455,159 @@ def poll_all(devices, policy, inventory):
 
 
 
-def write_csv(filename, cycle, results):
+# ==========================================================
 
-    file_exists = os.path.exists(filename)
+# ANSIBLE HEAL
+
+# ==========================================================
+
+
+def run_ansible(hosts):
+
+    if not hosts:
+
+        return {
+
+            "exit_code": None,
+
+            "output": "No reachable drifted devices.",
+
+            "recap": "No PLAY RECAP",
+
+        }
+
+
+    limit_hosts = ",".join(hosts)
+
+
+    command = [
+
+        "ansible-playbook",
+
+        "-i", INVENTORY_FILE,
+
+        PLAYBOOK,
+
+        "--limit", limit_hosts,
+
+    ]
+
+
+    print("\n[AUTO-HEAL] Running Ansible...")
+
+    print("[AUTO-HEAL] Target:", limit_hosts)
+
+    print("[AUTO-HEAL] Playbook:", PLAYBOOK)
+
+
+    try:
+
+        result = subprocess.run(
+
+            command,
+
+            capture_output=True,
+
+            text=True,
+
+            timeout=ANSIBLE_TIMEOUT,
+
+        )
+
+
+        output = (result.stdout or "") + "\n" + (result.stderr or "")
+
+
+        recap_lines = [
+
+            line for line in output.splitlines()
+
+            if "PLAY RECAP" in line or
+
+            re.search(r"\bok=\d+.*changed=\d+", line)
+
+        ]
+
+
+        recap = "\n".join(recap_lines)
+
+
+        print(output)
+
+
+        print("[AUTO-HEAL] Exit code:", result.returncode)
+
+
+        return {
+
+            "exit_code": result.returncode,
+
+            "output": output,
+
+            "recap": recap if recap else "PLAY RECAP not found",
+
+        }
+
+
+    except subprocess.TimeoutExpired:
+
+        message = (
+
+            f"Ansible timed out after {ANSIBLE_TIMEOUT} seconds."
+
+        )
+
+
+        print("[AUTO-HEAL]", message)
+
+
+        return {
+
+            "exit_code": 124,
+
+            "output": message,
+
+            "recap": "PLAY RECAP unavailable (timeout)",
+
+        }
+
+
+    except Exception as error:
+
+        message = str(error)
+
+
+        print("[AUTO-HEAL] ERROR:", message)
+
+
+        return {
+
+            "exit_code": 1,
+
+            "output": message,
+
+            "recap": "PLAY RECAP unavailable",
+
+        }
+
+
+
+# ==========================================================
+
+# CSV REPORT
+
+# ==========================================================
+
+
+def write_csv(filename, cycle, results, actions):
+
+    file_exists = (
+
+        os.path.exists(filename)
+
+        and os.path.getsize(filename) > 0
+
+    )
 
 
     with open(filename, "a", newline="") as file:
@@ -387,7 +615,7 @@ def write_csv(filename, cycle, results):
         writer = csv.writer(file)
 
 
-        if not file_exists or os.path.getsize(filename) == 0:
+        if not file_exists:
 
             writer.writerow([
 
@@ -441,10 +669,84 @@ def write_csv(filename, cycle, results):
 
                     check["status"],
 
-                    "NONE",
+                    actions.get(device_name, "NONE"),
 
                 ])
 
+
+
+# ==========================================================
+
+# INCIDENT REPORT
+
+# ==========================================================
+
+
+def write_incident_report(filename, message):
+
+    timestamp = datetime.now().strftime(
+
+        "%Y-%m-%d %H:%M:%S"
+
+    )
+
+
+    with open(filename, "a") as file:
+
+        file.write(f"\n## {timestamp}\n\n")
+
+        file.write(message)
+
+        file.write("\n\n")
+
+
+
+# ==========================================================
+
+# DISPLAY CHECK RESULTS
+
+# ==========================================================
+
+
+def display_results(results):
+
+    for device_name in sorted(results):
+
+        for check in results[device_name]:
+
+            status = check["status"]
+
+
+            if status == "COMPLIANT":
+
+                label = "[OK]"
+
+            elif status == "DRIFT":
+
+                label = "[DRIFT]"
+
+            else:
+
+                label = "[UNREACHABLE]"
+
+
+            print(
+
+                f"{label} {device_name} - "
+
+                f"{check['code']} {check['item']}: "
+
+                f"{check['actual']}"
+
+            )
+
+
+
+# ==========================================================
+
+# MAIN GUARDIAN: WATCH + HEAL + VERIFY + REPORT
+
+# ==========================================================
 
 
 def main():
@@ -459,6 +761,8 @@ def main():
 
     interval = policy["guardian"]["poll_interval"]
 
+    max_attempts = policy["guardian"]["max_heal_attempts"]
+
     xyz = policy["npm_xyz"]
 
 
@@ -469,9 +773,16 @@ def main():
     )
 
 
+    report_file = os.path.join(
+
+        BASE_DIR, f"incident_report_{xyz}.md"
+
+    )
+
+
     print(
 
-        f"[GUARDIAN - {xyz}] monitoring "
+        f"\n[GUARDIAN - {xyz}] monitoring "
 
         f"{', '.join(d['name'] for d in devices)} "
 
@@ -483,71 +794,364 @@ def main():
     cycle = 0
 
 
+    # Incident state
+
+    incident_open = False
+
+    incident_start = None
+
+    incident_attempts = 0
+
+    incident_hosts = set()
+
+    escalation_reported = False
+
+
     try:
 
         while True:
 
+            cycle_start = time.time()
+
             cycle += 1
 
-            start = time.time()
+
+            print("\n" + "=" * 55)
+
+            print(f"GUARDIAN CYCLE {cycle}")
+
+            print("=" * 55)
 
 
-            print(
+            # WATCH
 
-                f"\n[{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}] "
+            poll_start = time.time()
 
-                f"=== cycle {cycle} ==="
+
+            results = poll_all(
+
+                devices, policy, inventory
 
             )
 
 
-            results = poll_all(devices, policy, inventory)
+            polling_time = time.time() - poll_start
 
 
-            for device_name in sorted(results):
+            display_results(results)
 
-                for check in results[device_name]:
 
-                    if check["status"] == "COMPLIANT":
+            print(
 
-                        symbol = "OK"
+                f"\nPolling {len(devices)} devices "
 
-                    elif check["status"] == "DRIFT":
+                f"completed in {polling_time:.2f} seconds"
 
-                        symbol = "DRIFT"
+            )
 
-                    else:
 
-                        symbol = "UNREACHABLE"
+            # Identify DRIFT and UNREACHABLE devices
+
+            drift_hosts = []
+
+            unreachable_hosts = []
+
+
+            for device_name, checks in results.items():
+
+                statuses = [c["status"] for c in checks]
+
+
+                if "UNREACHABLE" in statuses:
+
+                    unreachable_hosts.append(device_name)
+
+
+                elif "DRIFT" in statuses:
+
+                    drift_hosts.append(device_name)
+
+
+            actions = {
+
+                device["name"]: "NONE"
+
+                for device in devices
+
+            }
+
+
+            # OPEN INCIDENT
+
+            if drift_hosts and not incident_open:
+
+                incident_open = True
+
+                incident_start = datetime.now()
+
+                incident_attempts = 0
+
+                incident_hosts = set()
+
+                escalation_reported = False
+
+
+                print("\n[INCIDENT] New incident opened.")
+
+
+                write_incident_report(
+
+                    report_file,
+
+                    (
+
+                        f"Incident opened at {incident_start}.\n"
+
+                        f"Initial drift devices: {', '.join(drift_hosts)}."
+
+                    ),
+
+                )
+
+
+            # HEAL DRIFTED REACHABLE DEVICES
+
+            if incident_open and drift_hosts:
+
+                incident_hosts.update(drift_hosts)
+
+
+                if incident_attempts < max_attempts:
+
+                    incident_attempts += 1
 
 
                     print(
 
-                        f"[{symbol}] {device_name} "
+                        f"\n[AUTO-HEAL] Attempt "
 
-                        f"{check['code']} {check['item']}: "
-
-                        f"{check['actual']}"
+                        f"{incident_attempts}/{max_attempts}"
 
                     )
 
 
-            elapsed = time.time() - start
+                    for host in drift_hosts:
+
+                        actions[host] = "TRIGGER_ANSIBLE"
 
 
-            print(
+                    heal_result = run_ansible(drift_hosts)
 
-                f"\npolled {len(devices)} devices "
 
-                f"in {elapsed:.2f}s"
+                    write_incident_report(
+
+                        report_file,
+
+                        (
+
+                            f"Attempt {incident_attempts}/{max_attempts}\n"
+
+                            f"Target devices: {', '.join(drift_hosts)}\n"
+
+                            f"Exit code: {heal_result['exit_code']}\n\n"
+
+                            f"PLAY RECAP:\n"
+
+                            f"{heal_result['recap']}\n\n"
+
+                            f"Output:\n{heal_result['output']}"
+
+                        ),
+
+                    )
+
+
+                else:
+
+                    if not escalation_reported:
+
+                        print(
+
+                            "\n[ESCALATE] Still drifting after "
+
+                            f"{max_attempts} remediation attempts."
+
+                        )
+
+
+                        for host in drift_hosts:
+
+                            actions[host] = "ESCALATE_HUMAN"
+
+
+                        write_incident_report(
+
+                            report_file,
+
+                            (
+
+                                "ESCALATION\n"
+
+                                f"Still drifting after {max_attempts} "
+
+                                "remediation attempts.\n"
+
+                                f"Devices: {', '.join(drift_hosts)}.\n"
+
+                                "Human intervention is required."
+
+                            ),
+
+                        )
+
+
+                        escalation_reported = True
+
+
+            # KEEP INCIDENT OPEN IF DEVICE IS UNREACHABLE
+
+            if incident_open and unreachable_hosts:
+
+                print(
+
+                    "\n[INCIDENT] Waiting for unreachable devices: "
+
+                    + ", ".join(unreachable_hosts)
+
+                )
+
+
+                write_incident_report(
+
+                    report_file,
+
+                    (
+
+                        "Incident remains open.\n"
+
+                        "UNREACHABLE devices: "
+
+                        + ", ".join(unreachable_hosts)
+
+                    ),
+
+                )
+
+
+            # VERIFY RECOVERY
+
+            all_compliant = all(
+
+                check["status"] == "COMPLIANT"
+
+                for checks in results.values()
+
+                for check in checks
 
             )
 
 
-            write_csv(csv_file, cycle, results)
+            if incident_open and all_compliant:
 
+                recovered_at = datetime.now()
+
+                recovery_time = (
+
+                    recovered_at - incident_start
+
+                ).total_seconds()
+
+
+                print(
+
+                    "\n[RECOVERED] Incident closed, "
+
+                    f"time to recover {recovery_time:.2f}s"
+
+                )
+
+
+                for host in incident_hosts:
+
+                    actions[host] = "VERIFIED_RECOVERED"
+
+
+                write_incident_report(
+
+                    report_file,
+
+                    (
+
+                        "Incident recovered and closed.\n"
+
+                        f"Affected devices: {', '.join(sorted(incident_hosts))}\n"
+
+                        f"Time to recover: {recovery_time:.2f} seconds."
+
+                    ),
+
+                )
+
+
+                incident_open = False
+
+                incident_start = None
+
+                incident_attempts = 0
+
+                incident_hosts = set()
+
+                escalation_reported = False
+
+
+            # CSV
+
+            write_csv(
+
+                csv_file,
+
+                cycle,
+
+                results,
+
+                actions,
+
+            )
+
+
+            # CYCLE SUMMARY
+
+            print("\nCycle summary:")
+
+
+            if all_compliant:
+
+                print("[OK] All checks COMPLIANT.")
+
+            else:
+
+                print(
+
+                    f"[SUMMARY] DRIFT: {len(drift_hosts)}, "
+
+                    f"UNREACHABLE: {len(unreachable_hosts)}"
+
+                )
+
+
+            # WAIT UNTIL NEXT CYCLE
+
+            elapsed = time.time() - cycle_start
 
             sleep_time = max(0, interval - elapsed)
+
+
+            print(
+
+                f"\nNext cycle in {sleep_time:.2f} seconds..."
+
+            )
+
 
             time.sleep(sleep_time)
 
